@@ -4,7 +4,7 @@ Copyright 2022, Robert M. Samples, Sara P. Puckett, and Marcy J. Balunas
 """
 
 ## ==> GUI FILE
-from main import MainWindow, query, start_functime, stop_functime, reset_runtime, ftrdialog, dialog
+from main import MainWindow, start_functime, stop_functime, reset_runtime, ftrdialog, dialog
 #import masstdriver #from old version of masst search push
 import webbrowser #may not be needed now
 from mzmineimport import format_check
@@ -283,15 +283,17 @@ class UIFunctions(MainWindow):
     def goto_abund(self):
         self.ftrdialog.ui.btn_masst.hide()
         self.ftrdialog.ui.stackedWidget.setCurrentIndex(2)
-        self.highlight_feature(self.pickedfeature)
+        # Refresh (not re-select/toggle) the current feature's display now
+        # that the abundance tab is active.
+        self._refresh_highlight()
         UIFunctions.reset_ftrdialogbar(self)
         self.ftrdialog.ui.btn_abund.setStyleSheet(self.ui.ftbar_activebtn)
-        
+
     def goto_hits(self):
         self.ftrdialog.ui.btn_masst.hide()
         self.ftrdialog.ui.stackedWidget.setCurrentIndex(0)
-        
-        self.highlight_feature(self.pickedfeature)
+
+        self._refresh_highlight()
         UIFunctions.reset_ftrdialogbar(self)
         self.ftrdialog.ui.btn_hits.setStyleSheet(self.ui.ftbar_activebtn)
         
@@ -330,170 +332,206 @@ class UIFunctions(MainWindow):
     #colour buttons
     def colour_picker1(self):
         """
-        Allows user to pick a color from color dialog and sets the selected color to the selected query set's color attribute.
-
+        Allows user to pick a color from color dialog and sets the selected
+        groupset's colour attribute.
         """
         color = QColorDialog.getColor()
-        self.querys[self.selset].colour = color.name() 
-        self.ui.btn_col1.setStyleSheet("QPushButton {border: 2px solid lightgrey; background-color: " + str(self.querys[self.selset].colour) +";}")
-    
+        self.groupsetmodel.update(self.groupsetmodel.selected_index, colour=color.name())
+        self.ui.btn_col1.setStyleSheet("QPushButton {border: 2px solid lightgrey; background-color: " + str(self.groupsetmodel.selected.colour) +";}")
+
     def updatesets(self):
         """
-        Updates the list of query sets in the GUI and sets the selected query set.
-
+        Rebuilds the groupset list widget from the model and restores selection.
         """
         selitem = self.ui.listWidget_pltgrps.currentRow() - 1
         selitem = max(selitem, 0)
-        
+
         self.ui.listWidget_pltgrps.clear()
-        for query in self.querys:
-            item = QListWidgetItem(query.name)
+        for groupset in self.groupsetmodel:
+            item = QListWidgetItem(groupset.name)
             item.setFlags(item.flags() | QtCore.Qt.ItemIsEditable)
             self.ui.listWidget_pltgrps.addItem(item)
-    
+
         self.ui.listWidget_pltgrps.setCurrentRow(selitem)
         UIFunctions.updategroups(self)
-        
-    
+
+
     def updategroups(self):
         """
-        Updates the lists of groups for the selected query set in the GUI.
+        Syncs the three group-membership lists (and colour swatch) in the GUI
+        to the currently-selected groupset in the model.
         """
-        selgroup = self.ui.listWidget_pltgrps.currentRow()
-        self.selset = selgroup
-    
+        selgroup = self.groupsetmodel.select(self.ui.listWidget_pltgrps.currentRow())
+
         self.ui.listWidget_allgrps.clear()
         self.ui.listWidget_orgrps.clear()
         self.ui.listWidget_andgrps.clear()
-    
-        for group in self.querys[selgroup].excl:
+
+        groupset = self.groupsetmodel.selected
+        if groupset is None:
+            return
+
+        for group in groupset.excl:
             self.ui.listWidget_allgrps.addItem(QListWidgetItem(group))
-        for group in self.querys[selgroup].src:
+        for group in groupset.src:
             self.ui.listWidget_orgrps.addItem(QListWidgetItem(group))
-        for group in self.querys[selgroup].incl:
+        for group in groupset.incl:
             self.ui.listWidget_andgrps.addItem(QListWidgetItem(group))
-    
+
         self.ui.btn_col1.setStyleSheet(
-            "QPushButton {border: 2px solid lightgrey; background-color: " + 
-            str(self.querys[self.selset].colour) +";}"
+            "QPushButton {border: 2px solid lightgrey; background-color: " +
+            str(groupset.colour) +";}"
         )
-    
+
     def writegroups(self):
         """
-        Writes the changes made to the query set's name, included groups, excluded groups, and source groups in the GUI to the query object.
+        Writes the GUI's groupset name/included/excluded/source-group widgets
+        back into the model for the currently-selected groupset.
         """
-        if 0 <= self.selset < self.ui.listWidget_pltgrps.count():
+        selset = self.groupsetmodel.selected_index
+        if 0 <= selset < self.ui.listWidget_pltgrps.count():
             try:
-                self.querys[self.selset].name = self.ui.listWidget_pltgrps.item(self.selset).text()
+                name = self.ui.listWidget_pltgrps.item(selset).text()
             except Exception:
-                pass
-    
-            self.querys[self.selset].excl = [self.ui.listWidget_allgrps.item(x).text() for x in range(self.ui.listWidget_allgrps.count())]
-            self.querys[self.selset].src = [self.ui.listWidget_orgrps.item(x).text() for x in range(self.ui.listWidget_orgrps.count())]
-            self.querys[self.selset].incl = [self.ui.listWidget_andgrps.item(x).text() for x in range(self.ui.listWidget_andgrps.count())]
-    
+                name = None
+
+            self.groupsetmodel.update(
+                selset,
+                name=name,
+                excl=[self.ui.listWidget_allgrps.item(x).text() for x in range(self.ui.listWidget_allgrps.count())],
+                src=[self.ui.listWidget_orgrps.item(x).text() for x in range(self.ui.listWidget_orgrps.count())],
+                incl=[self.ui.listWidget_andgrps.item(x).text() for x in range(self.ui.listWidget_andgrps.count())],
+            )
+
         UIFunctions.updategroups(self)
-        
-        
+
+
     def addgroup(self, name = 'New Feature Set'):
         """
-        Adds a new query set to the list of query sets in the GUI and to the querys list.
+        Adds a new groupset (excluding every known biological group by
+        default) to the model and the GUI list.
         """
         item = QListWidgetItem(name)
         item.setFlags(item.flags() | QtCore.Qt.ItemIsEditable)
-        
+
         self.ui.listWidget_pltgrps.addItem(item)
         item.setSelected(True)
-        
-        currquery = query()
-        currquery.name = item.text()
-        currquery.src = []
-        currquery.incl = []
-        currquery.excl = []
-        currquery.color = '#000000'
-        
-        for group in self.groups:
-            currquery.excl.append(group)
-            
-        self.querys.append(currquery)
+
+        self.groupsetmodel.add(item.text(), all_groups=self.groups)
         self.ui.listWidget_pltgrps.setCurrentItem(item)
 
-            
+
     def removegroup(self):
         """
-        Removes the selected query set from the list of query sets in the GUI and from the querys list.
+        Removes the selected groupset from the model and the GUI list.
         """
-        selitem = self.ui.listWidget_pltgrps.currentRow()
-        self.querys.remove(self.querys[selitem])
+        self.groupsetmodel.remove(self.ui.listWidget_pltgrps.currentRow())
         UIFunctions.updatesets(self)
         
         
         
     #import buttons
     def loadsession(self):
-            """
-            Displays a file dialog to get the saved session file, calls the `read_save` method in `main.py` to read the saved 
-            data and updates the UI elements with the saved parameters.
-            """
-            try:
-                self.savefile, _  = QFileDialog.getOpenFileName(self, 'Open file', self.recentdir , 
-                                                                               "*.mpct")
-                self.savefile = Path(self.savefile)
-                self.recentdir = str(self.savefile.parent)
-                self.read_save(self.savefile)
-                
-                self.ui.lbl_pktbl.setText(self.filename.name)
-                self.ui.lbl_spllist.setText(self.samplelistfilename.name)
-                self.ui.lbl_splmdt.setText(self.extractmetadatafilename.name)
-                self.ui.lbl_msp.setText(self.fragfilename.name)
-                if len(str(self.outputdir)) <40:
-                    self.ui.lbl_outdir.setText(self.outputdir)
-                else:
-                    self.ui.lbl_outdir.setText('...' + str(self.outputdir)[-40:])
-                
-                self.ui.checkBox_cv.setChecked('cv' in self.analysis_paramsgui.graphfilters) # may be good to add seperate parameters for each filter instead of using str?
-                self.ui.radioButton_meancv.setChecked('average' in self.analysis_paramsgui.cvparam)
-                self.ui.radioButton_medcv.setChecked('median' in self.analysis_paramsgui.cvparam)
-                self.ui.lineEdit_cvthresh.setText(str(self.analysis_paramsgui.cvthresh))
-                self.ui.checkBox_mp.setChecked('rel' in self.analysis_paramsgui.graphfilters)
-                self.ui.lineEdit_rtwin.setText(str(self.analysis_paramsgui.RTwin))
-                self.ui.lineEdit_isowin.setText(str(self.analysis_paramsgui.isopeakwin))
-                self.ui.combo_maxisoshift.setCurrentIndex(self.analysis_paramsgui.maxisowin)
-                self.ui.checkBox_decon.setChecked('insource' in self.analysis_paramsgui.graphfilters)
-                self.ui.lineEdit_insourcethresh.setText(str(self.analysis_paramsgui.deconthresh))
-                self.ui.checkBox_blankfilter.setChecked(self.analysis_paramsgui.blnkfltr)
-                self.ui.combo_blankfil_name.setCurrentText(str(self.analysis_paramsgui.blnkgrp))
-                self.ui.radioButton_meancv.setChecked('average' in self.analysis_paramsgui.cvparam)
-                if 'absolute' in self.analysis_paramsgui.blankfilparam:
-                    self.ui.lineEdit_blankfilter_absthresh.setText(str(self.analysis_paramsgui.blankfilthresh))
-                    self.ui.radioButton_blankfilter_abs.setChecked(True)
-                else:
-                    self.ui.lineEdit_blankfilter_relthresh.setText(str(self.analysis_paramsgui.blankfilthresh))
-                    self.ui.radioButton_blankfilter_rel.setChecked(True)
-                
+        """Open a saved ``.mpct`` session and restore every input/parameter widget.
 
-                self.ui.checkBox_pca.setChecked(self.analysis_paramsgui.PCA)
-                self.ui.checkBox_dend.setChecked(self.analysis_paramsgui.Dendrogram)
-                self.ui.checkBox_mzrt.setChecked(self.analysis_paramsgui.MZRTplt)
-                self.ui.checkBox_kmd.setChecked(self.analysis_paramsgui.KMD)
-                self.ui.checkBox_fc.setChecked(self.analysis_paramsgui.FC)
-                self.ui.checkBox_3dfc.setChecked(self.analysis_paramsgui.FC3Dplt)
-                self.ui.checkBox_ttest.setChecked(self.analysis_paramsgui.Ttest)
-                self.ui.checkBox_volcano.setChecked(self.analysis_paramsgui.Volcanoplt)
-                
-                self.ui.checkBox_FDR.setChecked(self.analysis_paramsgui.FDR)
-                self.dialog.ui.checkBox_bootstrap.setChecked(self.analysis_paramsgui.bootstrap)
-                self.ui.combo_expgrp.setCurrentText(str(self.analysis_paramsgui.statstgrps[0]))
-                self.ui.combo_ctrgrp.setCurrentText(str(self.analysis_paramsgui.statstgrps[1]))
-                
-                self.dialog.ui.combo_colorscheme.setCurrentText(self.analysis_paramsgui.colorscheme)
-                self.dialog.ui.lineEdit_pqthresh.setText(str(self.analysis_paramsgui.pqthresh))
-                self.dialog.ui.lineEdit_fcthresh.setText(str(self.analysis_paramsgui.fcthresh))
-                self.dialog.ui.checkBox_mdguide.setChecked(self.analysis_paramsgui.mdguide)
-            except Exception:
-               #self.error('Files in use, Close before analysis')
-               pass
-               return()
+        Opening the file is fatal if it fails, but each parameter is then
+        restored independently so a single missing/renamed field (e.g. from an
+        older save file) cannot silently abort restoration of the rest. The
+        previous implementation wrapped the whole body in ``try/except: pass``,
+        so the first failing widget (notably ``combo_maxisoshift``, which was
+        being given a float index that raises ``TypeError`` in PyQt5) left every
+        later parameter un-restored.
+        """
+        savefile, _ = QFileDialog.getOpenFileName(self, 'Open file', self.recentdir, "*.mpct")
+        if not savefile:
+            return
+        self.savefile = Path(savefile)
+        self.recentdir = str(self.savefile.parent)
+        try:
+            self.read_save(self.savefile)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            self.error('Could not open session file (see console)')
+            return
+
+        p = self.analysis_paramsgui
+
+        def restore(what, action):
+            try:
+                action()
+            except Exception as exc:
+                print('Warning: could not restore ' + what + ': ' + str(exc))
+
+        def set_maxiso():
+            # maxisowin is stored as a float (e.g. 3.0); map it to the matching
+            # combo item by text rather than passing a float as an index.
+            combo = self.ui.combo_maxisoshift
+            for cand in (str(int(p.maxisowin)), str(p.maxisowin)):
+                idx = combo.findText(cand)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+                    return
+
+        def set_blankfil():
+            if 'absolute' in p.blankfilparam:
+                self.ui.lineEdit_blankfilter_absthresh.setText(str(p.blankfilthresh))
+                self.ui.radioButton_blankfilter_abs.setChecked(True)
+            else:
+                self.ui.lineEdit_blankfilter_relthresh.setText(str(p.blankfilthresh))
+                self.ui.radioButton_blankfilter_rel.setChecked(True)
+
+        # ----- input file path labels -----
+        restore('peak table label', lambda: self.ui.lbl_pktbl.setText(self.filename.name))
+        restore('sample list label', lambda: self.ui.lbl_spllist.setText(self.samplelistfilename.name))
+        restore('metadata label', lambda: self.ui.lbl_splmdt.setText(self.extractmetadatafilename.name))
+        restore('fragment file label', lambda: self.ui.lbl_msp.setText(Path(self.fragfilename).name if self.fragfilename else ''))
+        restore('output dir label', lambda: self.ui.lbl_outdir.setText(
+            str(self.outputdir) if len(str(self.outputdir)) < 40 else '...' + str(self.outputdir)[-40:]))
+
+        # ----- filtering parameters -----
+        restore('CV filter', lambda: self.ui.checkBox_cv.setChecked('cv' in p.graphfilters))
+        restore('mean CV radio', lambda: self.ui.radioButton_meancv.setChecked('average' in p.cvparam))
+        restore('median CV radio', lambda: self.ui.radioButton_medcv.setChecked('median' in p.cvparam))
+        restore('CV threshold', lambda: self.ui.lineEdit_cvthresh.setText(str(p.cvthresh)))
+        restore('mispick filter', lambda: self.ui.checkBox_mp.setChecked('rel' in p.graphfilters))
+        restore('merge ions', lambda: self.ui.checkBox_merge.setChecked(getattr(p, 'merge', False)))
+        restore('RT window', lambda: self.ui.lineEdit_rtwin.setText(str(p.RTwin)))
+        restore('ringing window', lambda: self.ui.lineEdit_ringwin.setText(str(getattr(p, 'ringingwin', ''))))
+        restore('isotope window', lambda: self.ui.lineEdit_isowin.setText(str(p.isopeakwin)))
+        restore('max isotope shift', set_maxiso)
+        restore('deconvolution filter', lambda: self.ui.checkBox_decon.setChecked('insource' in p.graphfilters))
+        restore('deconvolution threshold', lambda: self.ui.lineEdit_insourcethresh.setText(str(getattr(p, 'deconthresh', ''))))
+
+        # ----- blank filter -----
+        restore('blank filter', lambda: self.ui.checkBox_blankfilter.setChecked(p.blnkfltr))
+        restore('blank group', lambda: self.ui.combo_blankfil_name.setCurrentText(str(p.blnkgrp)))
+        restore('blank filter mode', set_blankfil)
+
+        # ----- database search -----
+        restore('kingdom', lambda: self.ui.combo_kingdom.setCurrentText(str(getattr(p, 'kingdom', ''))))
+        restore('genus', lambda: self.ui.lineEdit_genus.setText(str(getattr(p, 'genus', ''))))
+        restore('ppm threshold', lambda: self.ui.lineEdit_ppmthresh.setText(str(getattr(p, 'ppmthresh', ''))))
+
+        # ----- plot toggles -----
+        restore('PCA', lambda: self.ui.checkBox_pca.setChecked(p.PCA))
+        restore('dendrogram', lambda: self.ui.checkBox_dend.setChecked(p.Dendrogram))
+        restore('m/z-RT plot', lambda: self.ui.checkBox_mzrt.setChecked(p.MZRTplt))
+        restore('KMD plot', lambda: self.ui.checkBox_kmd.setChecked(p.KMD))
+        restore('fold change', lambda: self.ui.checkBox_fc.setChecked(p.FC))
+        restore('3D fold change', lambda: self.ui.checkBox_3dfc.setChecked(p.FC3Dplt))
+        restore('t-test', lambda: self.ui.checkBox_ttest.setChecked(p.Ttest))
+        restore('volcano', lambda: self.ui.checkBox_volcano.setChecked(p.Volcanoplt))
+        restore('FDR', lambda: self.ui.checkBox_FDR.setChecked(p.FDR))
+        restore('bootstrap', lambda: self.dialog.ui.checkBox_bootstrap.setChecked(p.bootstrap))
+
+        # ----- statistics / plot params -----
+        restore('experimental group', lambda: self.ui.combo_expgrp.setCurrentText(str(p.statstgrps[0])))
+        restore('control group', lambda: self.ui.combo_ctrgrp.setCurrentText(str(p.statstgrps[1])))
+        restore('colour scheme', lambda: self.dialog.ui.combo_colorscheme.setCurrentText(p.colorscheme))
+        restore('p/q threshold', lambda: self.dialog.ui.lineEdit_pqthresh.setText(str(p.pqthresh)))
+        restore('fold-change threshold', lambda: self.dialog.ui.lineEdit_fcthresh.setText(str(p.fcthresh)))
+        restore('mass defect guide', lambda: self.dialog.ui.checkBox_mdguide.setChecked(p.mdguide))
                 
     def getfilename(self):
             self.filename, _  = QFileDialog.getOpenFileName(self, 'Open file', self.recentdir ,
@@ -595,5 +633,5 @@ class UIFunctions(MainWindow):
     def show_ftrdialog(self):
         self.ftrdialog.show()
         if self.pickedfeature != '':
-            self.highlight_feature(self.pickedfeature)
+            self._refresh_highlight()
 
