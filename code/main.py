@@ -6,6 +6,7 @@ Copyright 2022, Robert M. Samples, Sara P. Puckett, and Marcy J. Balunas
 import re
 
 import sys
+import numpy as np
 import pandas as pd
 pd.options.mode.chained_assignment = None  # default='warn'
 import time
@@ -35,6 +36,8 @@ import files
 from MSFaST import run_MSFaST, analysis_parameters
 from groupsets import GroupSet, GroupSetModel, build_query_dict
 from plotslots import PlotSlotRegistry
+from paramfields import save_checkbox_fields
+from csvcache import cached_read_csv, invalidate as invalidate_csv_cache
 from plotting import plot_abund, show_spectrum, show_featureplt, plot_heatmap, plot_mzrt, plot_samplecorr, kendrick, plot_volcano, plot_fc3d, plot_dendrogram, plot_PCA, prev_cv, gen_upsetplt, gen_treemap
 import getfragdb
 
@@ -540,16 +543,34 @@ class MainWindow(QMainWindow):
     
         msdata = pd.read_csv(self.filename, sep=',', header=None, index_col=[0, 1, 2], low_memory=False)
         groups = []
-    
+        unresolved = []
+
         for elem in msdata.iloc[2]:
-            biolgroup = combinedmetadata.loc[elem, 'Biological_Group']
             try:
+                biolgroup = combinedmetadata.loc[elem, 'Biological_Group']
+                if isinstance(biolgroup, pd.Series):
+                    # A duplicate Injection entry in the joined metadata makes
+                    # .loc[] return a Series instead of a scalar -- take the
+                    # first rather than letting the `in`/append below raise
+                    # on an ambiguous Series truth value.
+                    biolgroup = biolgroup.iloc[0]
                 if biolgroup not in groups:
-                    groups.append(combinedmetadata.loc[elem, 'Biological_Group'])
+                    groups.append(biolgroup)
             except Exception:
-                print(biolgroup)
-                print("")
-                print(groups)
+                unresolved.append(elem)
+
+        if unresolved:
+            # Report once, not once per row -- a dataset with many injections
+            # missing from the metadata join would otherwise spam the console
+            # with no visible indication anything is wrong, and self.groups
+            # would silently end up incomplete with no signal to the combo
+            # boxes/groupset editor that consume it.
+            unique_unresolved = sorted(set(map(str, unresolved)))
+            print(f"getgroups: {len(unique_unresolved)} injection(s) had no "
+                  f"matching Biological_Group and were skipped: {unique_unresolved}")
+            self.error(f"{len(unique_unresolved)} injection(s) missing from "
+                       "metadata -- biological group list may be incomplete.")
+
         self.groups = groups
     
         # Set experimental and control grp defaults in ui
@@ -585,9 +606,9 @@ class MainWindow(QMainWindow):
         Concatenate the hits and sort them by parts-per-million (ppm).
         """
         self.hitdb = {}
-        iondict = pd.read_csv(self.analysis_paramsgui.outputdir / 'iondict.csv', sep=',', header=[0], index_col=[0])
+        iondict = cached_read_csv(self.analysis_paramsgui.outputdir / 'iondict.csv', sep=',', header=[0], index_col=[0])
         iondict['hits'] = ''
-        msdata = pd.read_csv(self.analysis_paramsgui.outputdir / (self.analysis_paramsgui.filename.stem + '_filtered.csv'), sep=',', header=[2], index_col=None).iloc[:, :3]
+        msdata = cached_read_csv(self.analysis_paramsgui.outputdir / (self.analysis_paramsgui.filename.stem + '_filtered.csv'), sep=',', header=[2], index_col=None).iloc[:, :3]
     
         for _, mrow in msdata.iterrows():
             # Iterates over iondict, filters DB matches within window.
@@ -757,13 +778,18 @@ class MainWindow(QMainWindow):
             return
 
         # Read iondict file to get ion data
-        iondict = pd.read_csv(self.analysis_paramsgui.outputdir / 'iondict.csv',
+        iondict = cached_read_csv(self.analysis_paramsgui.outputdir / 'iondict.csv',
                               sep=',', header=[0], index_col=[0])
 
         # Update volcano plot with the selected feature
         if self.analysis_paramsgui.Volcanoplt:
+            # 'logfc' is never persisted to iondict.csv -- plot_volcano
+            # computes it in-memory from 'fc' (np.log2(iondict['fc'])) each
+            # time it draws, rather than writing it back to disk. Derive it
+            # the same way here instead of indexing a column that doesn't
+            # exist in the file.
             self.highlight['volcano'].set_data(
-                [iondict.loc[self.pickedfeature, 'logfc']],
+                [np.log2(iondict.loc[self.pickedfeature, 'fc'])],
                 [iondict.loc[self.pickedfeature, '-logq']]
             )
             self.canvas['volcano'].draw_idle()
@@ -855,8 +881,8 @@ class MainWindow(QMainWindow):
         if new_heatind == heatind:
             return
 
-        iondict = pd.read_csv(self.analysis_paramsgui.outputdir / 'iondict.csv', sep=',', header=[0], index_col=[0])
-        msdata = pd.read_csv(self.analysis_paramsgui.outputdir / (self.analysis_paramsgui.filename.stem + '_filtered.csv'), sep=',', header=[2], index_col=[0]).iloc[:, 2:]
+        iondict = cached_read_csv(self.analysis_paramsgui.outputdir / 'iondict.csv', sep=',', header=[0], index_col=[0])
+        msdata = cached_read_csv(self.analysis_paramsgui.outputdir / (self.analysis_paramsgui.filename.stem + '_filtered.csv'), sep=',', header=[2], index_col=[0]).iloc[:, 2:]
         index = cmind[new_heatind]
         name = msdata.index.tolist()[index]
     
@@ -872,12 +898,17 @@ class MainWindow(QMainWindow):
         Args:
             savefile (Path): The path to the saved session file.
         """
+        # Loading a session may point at an entirely different dataset's
+        # output directory -- drop any cached reads from whatever was
+        # previously loaded/analysed.
+        invalidate_csv_cache()
+
         print("read1")
         with open(savefile, 'rb') as read_pi:
             print("read3")
             self.savedata = pickle.load(read_pi)
             print("read2")
-    
+
         # Assign the analysis parameters
         self.analysis_paramsgui = self.savedata['parameters']
             
@@ -1125,6 +1156,10 @@ class MainWindow(QMainWindow):
         if getattr(self, '_analysis_thread', None) is not None and self._analysis_thread.isRunning():
             return
         self.dbsearchdone = False
+        # iondict.csv/_filtered.csv/_summarydata.csv from any previous run
+        # are about to be superseded -- drop cached reads of them so feature
+        # selection etc. doesn't serve stale data from before this run.
+        invalidate_csv_cache()
         start_functime()
         self.enumerate_inputs()
         print('')
@@ -1175,7 +1210,7 @@ class MainWindow(QMainWindow):
         stop_functime('treemap complete')
         
         # Used for point opacity based on abundance colouring
-        iondict = pd.read_csv(self.analysis_paramsgui.outputdir / 'iondict.csv', sep=',', header=[0], index_col=None)
+        iondict = cached_read_csv(self.analysis_paramsgui.outputdir / 'iondict.csv', sep=',', header=[0], index_col=None)
         self.analysis_paramsgui.maxval = iondict['logmax'].max()
 
         self._generate_plots()
@@ -1189,7 +1224,7 @@ class MainWindow(QMainWindow):
         # Writes filtering statistics in data review summary
         msdata_unformatted = pd.read_csv(self.analysis_paramsgui.filename, sep=',', header=[0, 1, 2], index_col=[0, 1, 2])
         msdata_formatted = pd.read_csv(self.analysis_paramsgui.outputdir / (self.analysis_paramsgui.filename.stem + '_formatted.csv'), sep=',', header=[0, 1, 2], index_col=[0, 1, 2])
-        msdata_filtered = pd.read_csv(self.analysis_paramsgui.outputdir / (self.analysis_paramsgui.filename.stem + '_filtered.csv'), sep=',', header=[0, 1, 2], index_col=[0, 1, 2])
+        msdata_filtered = cached_read_csv(self.analysis_paramsgui.outputdir / (self.analysis_paramsgui.filename.stem + '_filtered.csv'), sep=',', header=[0, 1, 2], index_col=[0, 1, 2])
         #test = open('testionfilters.pkl', 'wb') # this exports ionfilters as a pickle for debuging
         #pickle.dump(self.ionfilters, test)
         
@@ -1272,13 +1307,16 @@ class MainWindow(QMainWindow):
             self.atlas = self.atlas[self.atlas['genus'] == self.analysis_paramsgui.genus]
 
         
-        self.analysis_paramsgui.graphfilters = ''
+        # A list of active filter-name tokens, not a hand-built string --
+        # consumers that need the old space-joined string shape (e.g. an
+        # older .mpct save) go through groupsets.normalize_graphfilters().
+        self.analysis_paramsgui.graphfilters = []
         if self.ui.checkBox_cv.isChecked():
-            self.analysis_paramsgui.graphfilters += 'cv '
+            self.analysis_paramsgui.graphfilters.append('cv')
         if self.ui.checkBox_mp.isChecked():
-            self.analysis_paramsgui.graphfilters += 'rel '
+            self.analysis_paramsgui.graphfilters.append('rel')
         if self.ui.checkBox_decon.isChecked():
-            self.analysis_paramsgui.graphfilters += 'insource'
+            self.analysis_paramsgui.graphfilters.append('insource')
             self.analysis_paramsgui.deconthresh = float(self.ui.lineEdit_insourcethresh.text())
         
         
@@ -1310,20 +1348,14 @@ class MainWindow(QMainWindow):
             self.analysis_paramsgui.cvparam = 'median CV'
             
         
-        self.analysis_paramsgui.PCA = self.ui.checkBox_pca.isChecked()
-        self.analysis_paramsgui.Dendrogram = self.ui.checkBox_dend.isChecked()
-        self.analysis_paramsgui.bootstrap = self.dialog.ui.checkBox_bootstrap.isChecked()
-        self.analysis_paramsgui.MZRTplt = self.ui.checkBox_mzrt.isChecked()
-        self.analysis_paramsgui.KMD = self.ui.checkBox_kmd.isChecked()
-        self.analysis_paramsgui.mdguide = self.dialog.ui.checkBox_mdguide.isChecked()
-        self.analysis_paramsgui.FC = self.ui.checkBox_fc.isChecked()
-        self.analysis_paramsgui.FC3Dplt = self.ui.checkBox_3dfc.isChecked()
-        self.analysis_paramsgui.Ttest = self.ui.checkBox_ttest.isChecked()
-        self.analysis_paramsgui.Volcanoplt = self.ui.checkBox_volcano.isChecked()
+        # Plain 1:1 checkbox fields (no branching/derived values) -- see
+        # paramfields.py for the shared save/restore schema; the matching
+        # restore side is loadsession()'s restore_checkbox_fields() call.
+        save_checkbox_fields(self, self.analysis_paramsgui)
+
         self.analysis_paramsgui.pqthresh = float(self.dialog.ui.lineEdit_pqthresh.text())
         self.analysis_paramsgui.fcthresh = float(self.dialog.ui.lineEdit_fcthresh.text())
         self.analysis_paramsgui.colorscheme = self.dialog.ui.combo_colorscheme.currentText()
-        self.analysis_paramsgui.FDR = self.ui.checkBox_FDR.isChecked()
         self.analysis_paramsgui.relfil = self.ui.checkBox_mp.isChecked()
         self.analysis_paramsgui.CVfil = self.ui.checkBox_cv.isChecked()
         self.analysis_paramsgui.decon = self.ui.checkBox_decon.isChecked()
