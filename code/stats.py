@@ -379,10 +379,14 @@ def runttest(analysis_params, statstgrps, groupsets):
     iondict['qval'] = iondict['p'] * num_ions / iondict['qval']
     iondict = iondict.sort_values(by=['p'], ascending=False)
     
-    # Compute minimum q-value
+    # Compute minimum q-value. A feature with no p-value (no t-test result,
+    # e.g. not measured in one of the groups) has no q-value either: it is
+    # skipped, rather than taking the smallest q-value of the others.
     min_qval = 1
     qvals = iondict['qval'].tolist()
     for pos in range(len(qvals)):
+        if np.isnan(qvals[pos]):
+            continue
         if qvals[pos] < min_qval:
             min_qval = qvals[pos]
         else:
