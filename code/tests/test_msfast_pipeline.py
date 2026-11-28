@@ -166,7 +166,12 @@ def test_qvalues_are_finite_positive_and_consistent_with_logq(pipeline_result):
     params, _ = pipeline_result
     qdata = pd.read_csv(params.outputdir / (params.filename.stem + '_qvalues.csv'),
                          sep=',', header=[0])
+    # A feature with no t-test result has no q-value; every other one has a
+    # finite, positive q-value.
+    tested = qdata['p'].notna().to_numpy()
     qval = qdata['qval'].to_numpy()
-    assert np.isfinite(qval).all()
-    assert (qval > 0).all()
-    np.testing.assert_allclose(qdata['-logq'].to_numpy(), -np.log10(qval), rtol=1e-9)
+    assert np.isnan(qval[~tested]).all()
+    assert np.isfinite(qval[tested]).all()
+    assert (qval[tested] > 0).all()
+    np.testing.assert_allclose(qdata['-logq'].to_numpy()[tested], -np.log10(qval[tested]),
+                               rtol=1e-9)
