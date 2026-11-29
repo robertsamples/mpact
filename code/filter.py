@@ -10,6 +10,7 @@ import math
 import scipy.cluster.hierarchy as spc
 from scipy import stats
 import mspwriter
+import qualityscore
 
 class ionmerge:
     """
@@ -252,14 +253,20 @@ def cvfilter(analysis_params, ionfilterlist, threshold):
     by_sample = msdata.T.groupby(level=[0, 1], sort=True)
     mean_values = by_sample.mean().T     # features x (group, sample)
     std_values = by_sample.std().T
-    del by_sample, msdata
+    del by_sample
+
+    # Per feature, the share of its CV samples with an injection missing:
+    # the data quality score's Multimodality (qualityscore.py).
+    gate = getattr(analysis_params, 'cvgate', False)
+    missing = qualityscore.missing_injections(
+        msdata, float(getattr(analysis_params, 'cvgate_frac', 0.01)) if gate else None)
+    del msdata
 
     # Calculate CV (NaN for a sample with one injection or no signal)
     msdata_cv = std_values / mean_values
     msdata_cv.index = msdata_cv.index.get_level_values(0)
     mean_values.index = msdata_cv.index
 
-    gate = getattr(analysis_params, 'cvgate', False)
     if gate:
         frac = float(getattr(analysis_params, 'cvgate_frac', 0.01))
         print(f'  beta: samples below {frac:g} x the feature maximum left out of its CV')
@@ -275,6 +282,7 @@ def cvfilter(analysis_params, ionfilterlist, threshold):
     iondict['median CV'] = msdatamediancv
     if gate:
         iondict['CV samples used'] = msdata_cv.notna().sum(axis=1)
+    iondict[qualityscore.MISSING_COLUMN] = missing
     iondict.to_csv(analysis_params.outputdir / 'iondict.csv', header=True, index=True)
 
     # Determine ions to keep and reject based on CV threshold

@@ -28,6 +28,22 @@ Definitions (as originally implemented):
 - ``sumskew`` (Skewness) = normalised integrated gap between the mean-CV and
   median-CV curves: how asymmetric the CV distribution is.
 - ``qualscore`` (Overall) = (1 - skew) x rep x 100.
+
+Added 2026-11-29:
+- ``missing`` (Multimodality) = the share of features whose median CV
+  comes from samples with some, but not all, of their injections missing.
+  A missing injection pulls a sample's CV to a fixed value: with n
+  injections of which k are missing, about sqrt(k n / ((n - k)(n - 1))), so
+  0.87 and 1.73 for triplicates. Those features make the extra peaks in the
+  median-CV distribution. An injection counts as missing at or under
+  ``MISSING_FRACTION`` (5%) of the sample's largest injection, which also
+  catches most gap-filled values. The cutoff sets where flagged features
+  start: [1, 1, f] has CV sqrt(3)(1 - f)/(2 + f), 0.80 at 5%, so the flagged
+  peak at 0.87 does not reach down into the tail of real but irreproducible
+  features (at 10% it began at 0.74). Measured by the CV filter
+  (``missing_injections``) and stored in iondict.csv as ``CV missing
+  injections``; when present, Overall = (1 - skew) x (1 - missing) x rep x
+  100. Without it (older runs) Overall is as originally defined.
 """
 
 import math
@@ -47,16 +63,22 @@ class CVQualityResult:
         rep: reproducibility fraction (0-1); ``100*rep`` is the displayed %.
         sumskew: skewness fraction (0-1); ``100*sumskew`` is the displayed %.
         qualscore: overall quality score (already on a 0-100 scale).
+        missing: share (0-1) of features whose median CV comes from samples
+            with missing injections, or None when the iondict has no
+            ``CV missing injections`` column.
     """
-    __slots__ = ('iondictmean', 'iondictmed', 'modelstdev', 'rep', 'sumskew', 'qualscore')
+    __slots__ = ('iondictmean', 'iondictmed', 'modelstdev', 'rep', 'sumskew', 'qualscore',
+                 'missing')
 
-    def __init__(self, iondictmean, iondictmed, modelstdev, rep, sumskew, qualscore):
+    def __init__(self, iondictmean, iondictmed, modelstdev, rep, sumskew, qualscore,
+                 missing=None):
         self.iondictmean = iondictmean
         self.iondictmed = iondictmed
         self.modelstdev = modelstdev
         self.rep = rep
         self.sumskew = sumskew
         self.qualscore = qualscore
+        self.missing = missing
 
 
 def noise_model_cv(average_n):
@@ -138,4 +160,67 @@ def compute_cv_quality(iondict, average_n):
     rep = ((aucmed + aucav) / 2) / (modelstdev * 100)
     qualscore = (1 - sumskew) * rep * 100
 
-    return CVQualityResult(iondictmean, iondictmed, modelstdev, rep, sumskew, qualscore)
+    missing = None
+    if MISSING_COLUMN in iondict.columns:
+        # A feature's median CV is a missing-injection CV when more than half
+        # of the samples it is taken over have a missing injection. Taken
+        # over the features measured (a run measured afterwards from a later
+        # table may lack some).
+        share = iondict[MISSING_COLUMN].dropna()
+        missing = float((share > 0.5).mean()) if len(share) else 0.0
+        qualscore *= 1 - missing
+
+    return CVQualityResult(iondictmean, iondictmed, modelstdev, rep, sumskew, qualscore,
+                           missing)
+
+
+MISSING_FRACTION = 0.05
+MISSING_COLUMN = 'CV missing injections'
+
+
+def missing_cv(n, k):
+    """The CV of a sample of ``n`` injections, ``k`` of them missing and the
+    rest equal: where the missing-injection peaks of the CV distribution
+    sit."""
+    return math.sqrt(k * n / ((n - k) * (n - 1)))
+
+
+def missing_injections(msdata, gate_frac=None, fraction=MISSING_FRACTION):
+    """Per feature, the share of the samples its CV is taken over in which
+    some, but not all, injections are missing.
+
+    Args:
+        msdata: features x injections (the ``_formatted.csv`` table), columns
+            (group, sample, injection).
+        gate_frac: the CV filter's sample cutoff (``cvgate_frac``) when it is
+            on: samples whose mean is under this fraction of the feature's
+            highest sample mean are not counted, as in ``cvfilter``.
+        fraction: an injection at or under this fraction of its sample's
+            largest injection counts as missing.
+
+    Returns:
+        Series indexed by feature id (the first index level); NaN for a
+        feature with no sample to take a CV over.
+    """
+    values = msdata.to_numpy(dtype=float)
+    keys = list(zip(msdata.columns.get_level_values(0), msdata.columns.get_level_values(1)))
+    codes, uniques = pd.factorize(pd.Series(keys))
+    means, partial = [], []
+    for sample in range(len(uniques)):
+        block = values[:, codes == sample]
+        count = block.shape[1]
+        largest = block.max(axis=1)
+        low = (block <= (fraction * largest)[:, None]).sum(axis=1)
+        means.append(np.where(count > 1, block.mean(axis=1), 0.0))
+        partial.append((low > 0) & (low < count) & (largest > 0))
+    means = np.stack(means, axis=1) if means else np.zeros((len(values), 0))
+    partial = np.stack(partial, axis=1) if partial else np.zeros((len(values), 0), dtype=bool)
+    # The samples cvfilter takes a CV over: a mean above zero (and two or
+    # more injections), and, with the cutoff, a mean near the feature's top.
+    used = means > 0
+    if gate_frac:
+        used &= means >= means.max(axis=1, keepdims=True) * float(gate_frac)
+    counted = used.sum(axis=1)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        share = np.where(counted > 0, (partial & used).sum(axis=1) / counted, np.nan)
+    return pd.Series(share, index=msdata.index.get_level_values(0))
