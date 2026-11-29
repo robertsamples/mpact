@@ -166,6 +166,66 @@ def test_matches_original_inline_on_real_iondict(tmp_path):
 
     result = qualityscore.compute_cv_quality(iondict, average_n)
     ref_rep, ref_skew, ref_qual = _reference_inline(iondict, average_n)
-    assert result.qualscore == pytest.approx(ref_qual)
+    # The CV filter now measures missing injections, and Overall is the
+    # original score times (1 - missing); the rest is unchanged.
+    assert qualityscore.MISSING_COLUMN in iondict.columns
+    assert 0 <= result.missing < 1
+    assert result.qualscore == pytest.approx(ref_qual * (1 - result.missing))
     assert result.rep == pytest.approx(ref_rep)
     assert result.sumskew == pytest.approx(ref_skew)
+    # Without the column: exactly the original.
+    original = qualityscore.compute_cv_quality(
+        iondict.drop(columns=[qualityscore.MISSING_COLUMN]), average_n)
+    assert original.qualscore == pytest.approx(ref_qual) and original.missing is None
+
+
+# --- missing injections (added 2026-11-29) ---------------------------------
+
+def _wide(rows, samples=('s1', 's2', 's3'), injections=3):
+    """A formatted-table-shaped frame: features x (group, sample, injection)."""
+    columns = pd.MultiIndex.from_tuples(
+        [('g', sample, f'{sample}_{i}') for sample in samples for i in range(injections)])
+    index = pd.MultiIndex.from_tuples([(f'f{i}', 100.0 + i, 1.0) for i in range(len(rows))])
+    return pd.DataFrame(np.asarray(rows, dtype=float), index=index, columns=columns)
+
+
+def test_missing_cv_positions_for_triplicates():
+    assert qualityscore.missing_cv(3, 1) == pytest.approx(0.866, abs=1e-3)
+    assert qualityscore.missing_cv(3, 2) == pytest.approx(1.732, abs=1e-3)
+
+
+def test_missing_injections_counts_gap_filled_values_but_not_spread():
+    frame = _wide([
+        [10, 11, 9,   10, 10, 10,   12, 9, 10],     # complete
+        [10, 10, 0,   10, 10, 0.5,  10, 11, 10],    # 2 of 3 samples miss one (0.5 is gap-filled)
+        [10, 5, 7,    10, 4, 9,     10, 6, 8],      # twofold spread, nothing missing
+        [0, 0, 0,     0, 0, 0,      10, 0, 0],      # one sample, two missing
+        [0, 0, 0,     0, 0, 0,      0, 0, 0],       # never seen
+    ])
+    share = qualityscore.missing_injections(frame)
+    assert list(share.index) == ['f0', 'f1', 'f2', 'f3', 'f4']
+    assert share['f0'] == 0 and share['f2'] == 0
+    assert share['f1'] == pytest.approx(2 / 3)
+    assert share['f3'] == 1
+    assert np.isnan(share['f4'])
+
+
+def test_missing_injections_follows_the_cv_sample_cutoff():
+    # Sample 3 is far below the others: with the cutoff on it is not counted.
+    frame = _wide([[100, 100, 100, 100, 90, 110, 1, 0, 1]])
+    assert qualityscore.missing_injections(frame)['f0'] == pytest.approx(1 / 3)
+    assert qualityscore.missing_injections(frame, gate_frac=0.05)['f0'] == 0
+
+
+def test_overall_includes_missing_injections_only_when_measured(tmp_path):
+    rng = np.random.default_rng(3)
+    cv = rng.uniform(0.02, 1.5, 400)
+    iondict = pd.DataFrame({'average CV': cv, 'median CV': cv * 0.9},
+                           index=[f'f{i}' for i in range(400)])
+    plain = qualityscore.compute_cv_quality(iondict, 3)
+    assert plain.missing is None
+    iondict[qualityscore.MISSING_COLUMN] = np.where(np.arange(400) < 100, 1.0, 0.0)
+    scored = qualityscore.compute_cv_quality(iondict, 3)
+    assert scored.missing == pytest.approx(0.25)
+    assert scored.qualscore == pytest.approx(plain.qualscore * 0.75)
+    assert (scored.rep, scored.sumskew) == (plain.rep, plain.sumskew)
