@@ -33,21 +33,19 @@ def tstat(m1, sd1, n1, m2, sd2, n2):
     denominator = (den1 + den2)**0.5
     return(np.absolute(numerator/denominator))
 
-def ws(sd1, n1, sd2, n2):
+def ws(s1, n1, s2, n2):
     """
     Calculates the effective sample size using the Welch-Satterthwaite equation.
 
     Args:
-        sd1 (float): Sample standard deviation of the first sample.
+        s1 (float): Standard error of the first sample.
         n1 (int): Sample size of the first sample.
-        sd2 (float): Sample standard deviation of the second sample.
+        s2 (float): Standard error of the second sample.
         n2 (int): Sample size of the second sample.
 
     Returns:
         float: The calculated effective sample size.
     """
-    s1 = sd1/(n1**.5)
-    s2 = sd2/(n2**.5)
     numerator = (s1**2/n1 + s2**2/n2)**2
     den1 = s1**4/((n1**2)*(n1-1))
     den2 = s2**4/((n2**2)*(n2-1))
