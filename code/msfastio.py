@@ -226,83 +226,82 @@ def write_analysisinfo(path, analysis, peaktable, samplelist, metadata, runtime)
     total = analysis.raw_count
     passed = len(analysis.filtered.index)
 
-    analysisrec = open(path, "w")
-    analysisrec.writelines(['Analysis Date: ' + str(datetime.now()) + '\n',
-                            'Runtime: ' + str(round(runtime, 2)) + ' seconds\n',
-                            'Input file: ' + str(peaktable) + '\n',
-                            'Sample list: ' + str(samplelist) + '\n',
-                            'Extract metadata file: ' + str(metadata) + '\n',
-                            'Number of injections: ' + str(columns.get_level_values(2).nunique()) + '\n',
-                            'Number of samples: ' + str(columns.get_level_values(1).nunique())  + '\n',
-                            'Number of biological groups: ' + str(columns.get_level_values(0).nunique())  + '\n',
-                            '\n',
-                            '\n',
-                            '---Filtering---\n',
-                            '-CV filtering-\n',
-                            'CV threshold: ' + str(s.cvthresh) + '\n',
-                            ('CV sample cutoff (beta): ' + str(s.cvgate_frac)
-                             + ' x feature maximum\n') if s.cvgate else '',
-                            ('Sample normalization (beta): '
-                             + {'sum': 'total signal', 'pqn': 'probabilistic quotient'}[s.samplenorm]
-                             + '\n'
-                             + ('Left out of normalization: '
-                                + ', '.join(map(str, s.samplenorm_skip or []))
-                                + '\n' if s.samplenorm_skip else '')
-                             ) if s.normalizing else '',
-                            '\n',
-                            '-Relative filtering-\n',
-                            'Ringing window: ' + str(s.ringingwin) + '\n',
-                            'Isotopic peak window: ' + str(s.isopeakwin) + '\n',
-                            'Dimer filter window: ' + str(s.dimerpeakwin) + '\n',
-                            'RT window: ' + str(s.RTwin) + '\n',
-                            'max isotopic peak shift: ' + str(s.maxisowin) + '\n',
-                            '\n',
-                            'Total features: ' + str(len(analysis.imported.index)) + '\n'])
-
     def failing(label, ions):
         return (label + ': ' + str(len(ions)) + '/' + str(total) + ' '
                 + str(round(100 * len(ions) / total, 2)) + '%\n')
 
-    text = ''
-    if s.mdfil:
-        text += failing('Features failing mass defect filtering', ionfilters['massdefect'].ions)
-    if s.relfil:
-        text += failing('Features failing peak correction filtering', ionfilters['relfil'].ions)
-    if s.blnkfltr:
-        text += failing('Features failing blank filtering', groupionlists[s.blnkgrp])
-    if s.decon:
-        text += failing('Features failing in-source/deconvolution filtering', ionfilters['insource'].ions)
-    if s.adductgrp:
-        text += failing('Features removed by adduct grouping', ionfilters['adduct'].ions)
-    if s.CVfil:
-        text += failing('Features failing CV filtering', ionfilters['cv'].ions)
-    text += 'Features failing any filters: ' + str(total - passed) + '/' + str(total) + ' ' + str(round(100 * (total - passed) / total, 2)) + '%\n'
-    text += 'Features passing all filters: ' + str(passed) + '/' + str(total) + ' ' + str(round(100 * passed / total, 2)) + '%\n'
+    with open(path, 'w') as analysisrec:
+        analysisrec.writelines(['Analysis Date: ' + str(datetime.now()) + '\n',
+                                'Runtime: ' + str(round(runtime, 2)) + ' seconds\n',
+                                'Input file: ' + str(peaktable) + '\n',
+                                'Sample list: ' + str(samplelist) + '\n',
+                                'Extract metadata file: ' + str(metadata) + '\n',
+                                'Number of injections: ' + str(columns.get_level_values(2).nunique()) + '\n',
+                                'Number of samples: ' + str(columns.get_level_values(1).nunique())  + '\n',
+                                'Number of biological groups: ' + str(columns.get_level_values(0).nunique())  + '\n',
+                                '\n',
+                                '\n',
+                                '---Filtering---\n',
+                                '-CV filtering-\n',
+                                'CV threshold: ' + str(s.cvthresh) + '\n',
+                                ('CV sample cutoff (beta): ' + str(s.cvgate_frac)
+                                 + ' x feature maximum\n') if s.cvgate else '',
+                                ('Sample normalization (beta): '
+                                 + {'sum': 'total signal', 'pqn': 'probabilistic quotient'}[s.samplenorm]
+                                 + '\n'
+                                 + ('Left out of normalization: '
+                                    + ', '.join(map(str, s.samplenorm_skip or []))
+                                    + '\n' if s.samplenorm_skip else '')
+                                 ) if s.normalizing else '',
+                                '\n',
+                                '-Relative filtering-\n',
+                                'Ringing window: ' + str(s.ringingwin) + '\n',
+                                'Isotopic peak window: ' + str(s.isopeakwin) + '\n',
+                                'Dimer filter window: ' + str(s.dimerpeakwin) + '\n',
+                                'RT window: ' + str(s.RTwin) + '\n',
+                                'max isotopic peak shift: ' + str(s.maxisowin) + '\n',
+                                '\n',
+                                'Total features: ' + str(len(analysis.imported.index)) + '\n'])
 
-    analysisrec.writelines([text,
-                            '\n',
-                            '\n',
-                            '---Graphing Parameters---\n',
-                            'Filters: \n'])
+        text = ''
+        if s.mdfil:
+            text += failing('Features failing mass defect filtering', ionfilters['massdefect'].ions)
+        if s.relfil:
+            text += failing('Features failing peak correction filtering', ionfilters['relfil'].ions)
+        if s.blnkfltr:
+            text += failing('Features failing blank filtering', groupionlists[s.blnkgrp])
+        if s.decon:
+            text += failing('Features failing in-source/deconvolution filtering', ionfilters['insource'].ions)
+        if s.adductgrp:
+            text += failing('Features removed by adduct grouping', ionfilters['adduct'].ions)
+        if s.CVfil:
+            text += failing('Features failing CV filtering', ionfilters['cv'].ions)
+        text += 'Features failing any filters: ' + str(total - passed) + '/' + str(total) + ' ' + str(round(100 * (total - passed) / total, 2)) + '%\n'
+        text += 'Features passing all filters: ' + str(passed) + '/' + str(total) + ' ' + str(round(100 * passed / total, 2)) + '%\n'
 
-    for elem in normalize_graphfilters(s.graphfilters):
-        analysisrec.write(elem + '\n')
+        analysisrec.writelines([text,
+                                '\n',
+                                '\n',
+                                '---Graphing Parameters---\n',
+                                'Filters: \n'])
 
-    analysisrec.writelines(['\n',
-                            '-Groups-\n'])
+        for elem in normalize_graphfilters(s.graphfilters):
+            analysisrec.write(elem + '\n')
 
-    for elem in s.querylist:
-        analysisrec.write(elem + '\n')
+        analysisrec.writelines(['\n',
+                                '-Groups-\n'])
 
-    analysisrec.writelines(['\n',
-                            '-Plots generated-\n',
-                            'RT/mz: ' + str(s.MZRTplt) + '\n',
-                            'RT/mz/FC: ' + str(s.FC3Dplt) + ' ' + str(s.statstgrps) + '\n',
-                            'KMD/mz ' + str(s.KMD) + '\n',
-                            #'KMD/mz/RT ' + str(analysis_params.___) + '\n',
-                            'PCA unfiltered: ' + str(s.PCA) + '\n',
-                            'PCA filtered: ' + str(s.PCA) + '\n',
-                            'Dendrogram (ward) unfiltered: ' + str(s.Dendrogram) + '\n',
-                            'Dendrogram (ward) Filtered: ' + str(s.Dendrogram) + '\n',
-                            'Volcano plot: ' + str(s.Volcanoplt) + ' ' + str(s.statstgrps) + '\n',])
-    analysisrec.close()
+        for elem in s.querylist:
+            analysisrec.write(elem + '\n')
+
+        analysisrec.writelines(['\n',
+                                '-Plots generated-\n',
+                                'RT/mz: ' + str(s.MZRTplt) + '\n',
+                                'RT/mz/FC: ' + str(s.FC3Dplt) + ' ' + str(s.statstgrps) + '\n',
+                                'KMD/mz ' + str(s.KMD) + '\n',
+                                #'KMD/mz/RT ' + str(analysis_params.___) + '\n',
+                                'PCA unfiltered: ' + str(s.PCA) + '\n',
+                                'PCA filtered: ' + str(s.PCA) + '\n',
+                                'Dendrogram (ward) unfiltered: ' + str(s.Dendrogram) + '\n',
+                                'Dendrogram (ward) Filtered: ' + str(s.Dendrogram) + '\n',
+                                'Volcano plot: ' + str(s.Volcanoplt) + ' ' + str(s.statstgrps) + '\n',])
