@@ -175,6 +175,45 @@ def test_match_index_respects_tolerance():
     assert t._match_index(250.0, None, features, 0.01, 0.05) is None
 
 
+def _any_within_by_scan(features, mz, rt, mz_tol, rt_tol):
+    """The linear scan ``filter_source_peaktable`` used before _FeatureIndex."""
+    return any(abs(fmz - mz) <= mz_tol and (frt is None or rt is None or abs(frt - rt) <= rt_tol)
+               for _compound, fmz, frt in features)
+
+
+def test_feature_index_gives_the_linear_scans_results():
+    """_FeatureIndex replaces two per-query scans over every feature, so it
+    must return exactly what they did: the earliest of equally close
+    features, None for no match, and the scans' handling of missing or
+    infinite values. Checked on random tables made to contain ties, values
+    exactly one tolerance apart, missing RTs and NaN/inf m/z."""
+    import random
+
+    rng = random.Random(7)
+    odd = [float('nan'), float('inf'), float('-inf')]
+    for _ in range(600):
+        grid = rng.choice([0.001, 0.005, 0.01])
+        values = [round(rng.uniform(100, 102) / grid) * grid for _ in range(8)]
+        features = []
+        for i in range(rng.choice([0, 1, 3, 12, 40])):
+            mz = rng.choice(odd) if rng.random() < 0.03 else rng.choice(values)
+            draw = rng.random()
+            rt = None if draw < 0.15 else float('nan') if draw < 0.18 else round(rng.uniform(0, 1), 2)
+            features.append((f'c{i}', mz, rt))
+        index = t._FeatureIndex(features)
+        for _ in range(10):
+            mz_tol, rt_tol = rng.choice([0.0, 0.005, 0.01]), rng.choice([0.0, 0.01, 0.05])
+            mz = (rng.choice(features)[1] + rng.choice([0.0, mz_tol, -mz_tol, grid])
+                  if features and rng.random() < 0.6 else rng.uniform(99.5, 102.5))
+            if rng.random() < 0.03:
+                mz = rng.choice(odd)
+            draw = rng.random()
+            rt = None if draw < 0.2 else float('nan') if draw < 0.23 else round(rng.uniform(0, 1), 2)
+            assert index.match(mz, rt, mz_tol, rt_tol) == t._match_index(mz, rt, features, mz_tol, rt_tol)
+            assert index.any_within(mz, rt, mz_tol, rt_tol) == \
+                _any_within_by_scan(features, mz, rt, mz_tol, rt_tol)
+
+
 # --------------------------------------------------------------------------- #
 # real example files (skipped when absent)
 # --------------------------------------------------------------------------- #
