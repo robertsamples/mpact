@@ -2,15 +2,35 @@
 MPACT
 Copyright 2022, Robert M. Samples, Sara P. Puckett, and Marcy J. Balunas
 Modifications Copyright 2026, Robert M. Samples and Yilu Chen
+
+The MSFaST pipeline: filtering and statistics for an untargeted LC-MS peak
+table.
+
+    peaks = msfastio.read_peak_table(peaktable, samplelist, metadata)
+    analysis = analyze(peaks.table, AnalysisSettings(...))
+    msfastio.write_outputs(analysis, outputdir, peaktable, peaks.header)
+
+``analyze`` runs every stage in memory and returns an ``Analysis`` holding
+every table it produced; nothing is read or written on the way.
+``run_MSFaST(params)`` is the entry point of earlier releases, which the
+desktop app and MPACT Web call: it reads the settings off an
+``analysis_parameters`` object, runs the three steps above, writes
+analysisinfo.txt and returns an ``AnalysisResult``.
 """
 
-import pandas as pd
-import numpy as np
-import filter
-import stats
-from groupsets import normalize_graphfilters
-from datetime import datetime
 import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+import pandas as pd
+
+import filter
+import msfastio
+import mspwriter
+import stats
+from analysissettings import AnalysisSettings
 
 #---Classes---
 
@@ -48,7 +68,7 @@ class groupset:  # parses the ions to be plotted as a specific color based on th
         for group in self.incl:
             iondict = iondict.loc[iondict['groups'].str.contains(' ' + str(group)), 'groups'].to_frame()
         self.ionlist = iondict.index.to_list()
-       
+
 class analysis_parameters:
     """
     An empty class that is used as a placeholder to hold analysis parameters.
@@ -77,95 +97,215 @@ class AnalysisResult:
         self.filtereddfs = filtereddfs
 
 
+@dataclass
+class Analysis:
+    """Everything ``analyze`` produced. The tables are named after the files
+    ``msfastio.write_outputs`` writes them to; peak tables are filter.py's
+    ``table`` layout and ``iondict`` is indexed by Compound.
+
+    Attributes:
+    - settings: the ``AnalysisSettings`` it ran with.
+    - raw_count: features in the input table.
+    - imported: the input table without features that have no signal
+      (<name>.csv in the output directory).
+    - table: ``imported`` after every stage that removes features or changes
+      abundances: the mass defect filter, merging, the blank filter (which
+      also drops the blank group's columns), deconvolution and sample
+      normalization (<name>_formatted.csv).
+    - filtered: the features of ``table`` that passed every filter
+      (<name>_filtered.csv).
+    - iondict: one row per imported feature with every filter's result and
+      statistic (iondict.csv).
+    - ionfilters, groupionlists, groupsets, filtereddfs: as AnalysisResult.
+    - The rest are None when their stage did not run: merged (peak correction
+      with merging), summary (group averaging; its ``average`` column is
+      <name>_groupaverages.csv), errprop (error propagation,
+      <name>_summarydata.csv), msp (deconvolution: the <name>.msp text),
+      adduct_attribution, normfactors and filtered_raw (sample
+      normalization: the factors, and ``filtered`` before scaling), teststats
+      and qvalues (t-test).
+    """
+    settings: AnalysisSettings
+    raw_count: int
+    imported: pd.DataFrame
+    table: pd.DataFrame
+    filtered: pd.DataFrame
+    iondict: pd.DataFrame
+    ionfilters: dict = field(default_factory=dict)
+    groupionlists: dict = field(default_factory=dict)
+    groupsets: dict = field(default_factory=dict)
+    filtereddfs: dict = field(default_factory=dict)
+    merged: Optional[pd.DataFrame] = None
+    summary: Optional[pd.DataFrame] = None
+    errprop: Optional[pd.DataFrame] = None
+    msp: Optional[str] = None
+    adduct_attribution: Optional[pd.DataFrame] = None
+    normfactors: Optional[pd.DataFrame] = None
+    filtered_raw: Optional[pd.DataFrame] = None
+    teststats: Optional[pd.DataFrame] = None
+    qvalues: Optional[pd.DataFrame] = None
+
+    def result(self):
+        """The ``AnalysisResult`` run_MSFaST returns."""
+        return AnalysisResult(ionfilters=self.ionfilters, groupionlists=self.groupionlists,
+                              groupsets=self.groupsets, filtereddfs=self.filtereddfs)
+
+
 #---Methods---
 
-def start_time(): 
-    """Function to start calculating runtime"""
-    global initial
-    initial = time.time()
-    return initial
-
-def stop_time(): 
-    """Function to stop calculating runtime and return the elapsed time"""
-    final = time.time()
-    return(final - initial)
-
-def importdata():
-    """Function to import data from files and format it"""
-    print('Loading files')
-
-    # Import sample/extract metadata
-    extractmetadata = pd.read_csv(analysis_params.extractmetadatafilename,
-                                   sep=',', header=0, index_col=None)
-
-    # Import instrument sample list
-    samplelist = pd.read_csv(analysis_params.samplelistfilename,
-                              sep=',', header=0, index_col=None)
-
-    # Join extract metadata and sample list by the sample code
-    combinedmetadata = (extractmetadata.set_index('Sample_Code')
-                        .join(samplelist.set_index('Sample_Code'))
-                        .reset_index().set_index('Injection'))
+def _check(settings):
+    """Stages that need another's results: the file-based pipeline stopped
+    with a missing-file error part way through the run instead."""
+    needs = (('prperr', 'grpave', 'error propagation needs group averaging (grpave)'),
+             ('FC', 'grpave', 'fold change needs group averaging (grpave)'),
+             ('Ttest', 'prperr', 't-tests need error propagation (prperr)'))
+    for stage, needed, message in needs:
+        if getattr(settings, stage) and not getattr(settings, needed):
+            raise ValueError(message)
 
 
-    # Import feature list
-    msdata = pd.read_csv(analysis_params.filename, sep=',', header=None,
-                          index_col=[0, 1, 2], low_memory=False)
-
-    # Iterate over header to format
-    for position, elem in enumerate(msdata.iloc[1]):
-        msdata.iloc[1, position] = combinedmetadata.loc[
-            msdata.iloc[2, position], 'Sample_Code']
-        msdata.iloc[0, position] = combinedmetadata.loc[
-            msdata.iloc[2, position], 'Biological_Group']
-
-    # Write formatted peak table
-    print('Writing formatted peak table')
-    msdata.to_csv(analysis_params.outputdir / (analysis_params.filename.stem + '_formatted.csv'),
-                   header=False, index=True)
-
-    # Import data from formatted peak table. This re-read is a genuine
-    # reshape, not a redundant one: writing with header=False/index=True
-    # then reading back with header=[0, 1, 2]/index_col=[0] promotes the
-    # first 3 (already-edited) data rows into a 3-level column header and
-    # collapses the 3-level row index down to one level -- replicating that
-    # in memory would mean re-deriving exactly what pd.read_csv's header/
-    # index parsing does (dtype inference, NaN handling, etc.) by hand, the
-    # same category of subtle mismatch that caused the LossySetitemError
-    # fixed earlier. Not worth the risk for one disk round-trip.
-    msdata = pd.read_csv(analysis_params.outputdir /
-                          (analysis_params.filename.stem + '_formatted.csv'),
-                          sep=',', header=[0, 1, 2], index_col=[0])
-
-    # Calculate mean of each row and drop rows with mean of 0
-    msdataave = msdata.iloc[:, 2:].astype(float)
-    msdataave['mean'] = msdataave.mean(axis=1, skipna=True)
-    msdata = msdata[msdataave['mean'] != 0]
-
-    # Save formatted peak table and original feature list
-    msdata.to_csv(analysis_params.outputdir / (analysis_params.filename.stem + '_formatted.csv'),
-                   header=True, index=True)
-    msdata.to_csv(analysis_params.outputdir / (analysis_params.filename.name),
-                   header=True, index=True)
-
-    # Build the feature dictionary (with KMD) from msdata already in memory
-    # instead of re-reading the file just written above with yet another
-    # header shape (header=[2], flattening the 3-level column header to its
-    # bottom level only). Equivalent to msdata.columns.get_level_values(2)
-    # plus resetting the index back to a plain Compound column -- verified
-    # against the previous disk-read version with real example data
-    # (identical values and dtypes) before relying on it here.
-    iondict = msdata.copy()
-    iondict.columns = iondict.columns.get_level_values(2)
-    iondict = iondict.reset_index().iloc[:, :3]
-    iondict.columns = ['Compound', 'm/z', 'Retention time (min)']
+def feature_dictionary(table):
+    """The feature dictionary of a peak table: its m/z and retention time,
+    and the fractional part of the m/z ('kmd'), indexed by Compound."""
+    iondict = pd.DataFrame({'m/z': table.index.get_level_values(1),
+                            'Retention time (min)': table.index.get_level_values(2)},
+                           index=pd.Index(table.index.get_level_values(0), name='Compound'))
     iondict['kmd'] = iondict['m/z'] - np.floor(iondict['m/z'])
-    iondict.to_csv(analysis_params.outputdir / 'iondict.csv', header=True, index=False)
+    return iondict
+
+
+def analyze(table, settings):
+    """
+    Run the MSFaST analysis on a peak table, in memory.
+
+    Args:
+        table (DataFrame): the peak table (``msfastio.read_peak_table``):
+            rows indexed by (Compound, m/z, retention time), columns by
+            (biological group, sample, injection).
+        settings (AnalysisSettings): the stages to run and their settings.
+
+    Returns:
+        Analysis: every table the run produced.
+    """
+    _check(settings)
+
+    # Drop features with no signal (a mean of 0 over every injection)
+    means = table.astype(float).mean(axis=1, skipna=True)
+    imported = filter.tidy(table[(means != 0).to_numpy()])
+    iondict = feature_dictionary(imported)
+
+    # Filtering and error propagation
+    print('Filtering data')
+    ionfilters = {}
+    # Every biological group's ion list (built by group averaging) plus one
+    # list per filter, added below whatever ran.
+    groupionlists = {}
+    work = imported
+    merged = summary = errprop = msp = attribution = None
+    normfactors = filtered_raw = teststats = qvalues = None
+
+    # 质量亏损过滤(在relfil/decon之前,先清掉化学上不可能的噪声离子)
+    # Its own switch: it used to sit inside `if relfil`, so it never ran with
+    # peak correction off.
+    if settings.mdfil:
+        ionfilters['massdefect'], iondict, work = filter.mass_defect_filter(
+            work, iondict, *settings.mass_defect_band(), drop_early=settings.md_drop_early)
+    if settings.relfil:
+        if settings.relfil_mode == 'beta':
+            ionfilters['relfil'], iondict = filter.relational_filter_beta(
+                work, iondict, settings.RTwin, settings.iso_ppm, settings.iso_max_n,
+                settings.iso_ratio_max, settings.ring_ratio_max, settings.ring_ppm,
+                settings.dimer_tol, settings.corr_cut, settings.corr_p)
+        else:
+            ionfilters['relfil'], iondict = filter.relational_filter(
+                work, iondict, settings.ringingwin, settings.maxisowin, settings.RTwin,
+                settings.dimerpeakwin)
+        if settings.merge:
+            work = merged = filter.merge_ions(work, ionfilters['relfil'].merge)
+    if settings.grpave:
+        summary = stats.group_summary(work)
+        print('Parsing ion lists')
+        groupionlists = filter.group_ion_lists(summary, settings.blankfilthresh)
+    if settings.blnkfltr:
+        work, iondict = filter.blank_filter(work, iondict, groupionlists[settings.blnkgrp],
+                                            settings.blnkgrp)
+    if settings.CVfil:
+        ionfilters['cv'], iondict = filter.cv_filter(work, iondict, settings.cvthresh, settings.cvparam,
+                                                     settings.cvgate, settings.cvgate_frac)
+    if settings.decon:
+        ionfilters['insource'], iondict, work = filter.deconvolve(work, iondict, settings.deconthresh)
+        msp = mspwriter.msp_text(ionfilters['insource'], table)
+    if settings.adductgrp:   # 新增:加合物/在源裂解/二聚体归组
+        adduct_removed, attribution, iondict = filter.adduct_group(
+            work, iondict, settings.adduct_list, settings.adduct_ppm, settings.adduct_window(),
+            settings.corr_cut, settings.corr_p, settings.adduct_mode)
+        ionfilters['adduct'] = filter.ionfilter('', list(adduct_removed))
+    filtered = filter.apply_filters(work, iondict)
+    # Beta sample normalization: after filtering, which it would not change
+    # (the filters compare features within a sample, or replicates of one
+    # sample), and before the group statistics, which it does change.
+    if settings.normalizing:
+        normfactors = stats.sample_factors(filtered, settings.samplenorm, settings.blnkgrp or '',
+                                           settings.samplenorm_skip)
+        filtered_raw = filtered
+        work = stats.scale_samples(work, normfactors)
+        filtered = stats.scale_samples(filtered, normfactors)
+        if settings.grpave:
+            summary = stats.group_summary(work)
+    if settings.prperr:
+        errprop = stats.propagate_error(summary)
+
+    # Parse ion lists and add filter lists
+    groupionlists['cv'] = ionfilters['cv'].ions if settings.CVfil else []
+    groupionlists['relfil'] = ionfilters['relfil'].ions if settings.relfil else []
+    groupionlists['insource'] = ionfilters['insource'].ions if settings.decon else []
+    groupionlists['adduct'] = ionfilters['adduct'].ions if settings.adductgrp else []
+    groupionlists['massdefect'] = ionfilters['massdefect'].ions if settings.mdfil else []
+
+    # Each feature's groups and filters, as one ' name name ...' string
+    flat = iondict.reset_index()
+    flat['groups'] = ''
+    for group in groupionlists:
+        flat.loc[flat['Compound'].isin(groupionlists[group]), 'groups'] += (' ' + str(group))
+    iondict = flat.set_index('Compound')
+
+    # Features the mass defect filter or adduct grouping removed belong to no
+    # Plot Feature Set. The older filters are kept out through the
+    # cv/rel/insource tokens the caller puts in each set's exclusions; these
+    # two have no token, and a mass-defect failure is dropped before group
+    # averaging, so it has an empty `groups` string that no exclusion matches.
+    beta_removed = {str(ion) for name in ('massdefect', 'adduct') for ion in groupionlists[name]}
+    plottable = iondict
+    if beta_removed:
+        plottable = iondict[~iondict.index.astype(str).isin(beta_removed)]
+    groupsets, filtereddfs = {}, {}
+    for elem in settings.querylist:
+        groupsets[elem] = groupset(elem, settings.querydict[elem], plottable)
+        filtereddfs[elem] = filter.listfilter(flat, groupsets[elem].ionlist, True)
+
+    if settings.FC:
+        iondict = stats.fold_change(summary, iondict, settings.statstgrps)
+    if settings.Ttest:
+        teststats, qvalues, iondict = stats.t_test(
+            errprop, iondict, filtered.index.get_level_values(0).tolist(),
+            [groupsets[elem].ionlist for elem in settings.querylist], settings.statstgrps)
+
+    return Analysis(settings=settings, raw_count=len(table.index), imported=imported, table=work,
+                    filtered=filtered, iondict=iondict, ionfilters=ionfilters,
+                    groupionlists=groupionlists, groupsets=groupsets, filtereddfs=filtereddfs,
+                    merged=merged, summary=summary, errprop=errprop, msp=msp,
+                    adduct_attribution=attribution, normfactors=normfactors,
+                    filtered_raw=filtered_raw, teststats=teststats, qvalues=qvalues)
 
 
 def run_MSFaST(params):
     """
     Runs the MSFaST analysis pipeline for the given analysis parameters.
+
+    Reads the settings off ``params`` (see AnalysisSettings.from_params), the
+    input files it names (``filename``, ``samplelistfilename``,
+    ``extractmetadatafilename``), runs ``analyze`` and writes every output
+    file and analysisinfo.txt to ``params.outputdir``.
 
     Args:
     params (analysis_parameters): The analysis parameters/inputs to run.
@@ -175,195 +315,16 @@ def run_MSFaST(params):
     groupionlists, groupsets, filtereddfs) -- nothing is written onto
     ``params`` or any other caller-supplied object.
     """
-    start_time()
+    started = time.time()
+    settings = AnalysisSettings.from_params(params)
+    peaks = msfastio.read_peak_table(params.filename, params.samplelistfilename,
+                                     params.extractmetadatafilename)
+    print('Writing formatted peak table')
+    analysis = analyze(peaks.table, settings)
 
-    # importdata()/filter.py/stats.py read and mutate this same object via
-    # the `global analysis_params` they declare -- unchanged from before,
-    # just no longer aliased through a caller-supplied `self.analysis_paramsgui`.
-    global analysis_params
-    analysis_params = params
-    importdata()
-
-    # Filtering and error propagation
-    print('Filtering data')
-    ionfilters = {}
-    # Initialise here (not only inside `if analysis_params.grpave:`) so the
-    # unconditional groupionlists[...] writes further down (and the blank
-    # filter, which reads it) can't raise NameError if grpave is ever off.
-    # The GUI currently forces grpave=True, but loaded sessions/tests need not.
-    groupionlists = {}
-    # 质量亏损过滤(在relfil/decon之前,先清掉化学上不可能的噪声离子)
-    # Its own switch: it used to sit inside `if relfil`, so it never ran with
-    # peak correction off.
-    if getattr(analysis_params, 'mdfil', False):
-        ionfilters = filter.mdfilter(analysis_params, ionfilters)
-    if analysis_params.relfil:
-        ionfilters = filter.relationalfilter(analysis_params, ionfilters)
-        if analysis_params.merge:
-            filter.mergeions(analysis_params, ionfilters)
-    if analysis_params.grpave:
-        stats.groupave(analysis_params)
-        print('Parsing ion lists')
-        groupionlists = filter.parsionlists(analysis_params)
-    if analysis_params.blnkfltr:
-        msdata = pd.read_csv(analysis_params.outputdir / (analysis_params.filename.stem + '_formatted.csv'), sep=',', header=[0, 1, 2], index_col=None)
-        msdata = filter.listfilter(msdata, groupionlists[analysis_params.blnkgrp], False)
-        msdata = msdata.drop(analysis_params.blnkgrp, axis=1, level=0)
-        msdata.to_csv(analysis_params.outputdir / (analysis_params.filename.stem + '_formatted.csv'), header=True, index=False)
-        iondict = pd.read_csv(analysis_params.outputdir / 'iondict.csv', sep=',', header=[0], index_col=0)
-        iondict['pass_blnkfil'] = ~iondict.index.isin(groupionlists[analysis_params.blnkgrp])
-        iondict.to_csv(analysis_params.outputdir / 'iondict.csv', header=True, index=True)
-    if analysis_params.CVfil:
-        ionfilters = filter.cvfilter(analysis_params, ionfilters, analysis_params.cvthresh)
-    if analysis_params.decon:
-        ionfilters = filter.decon(analysis_params, ionfilters)
-    if getattr(analysis_params, 'adductgrp', False):   # 新增:加合物/在源裂解/二聚体归组
-        adduct_removed = filter.adductgroup(analysis_params, getattr(analysis_params, 'adduct_list', None))
-        ionfilters['adduct'] = filter.ionfilter('', list(adduct_removed))
-    filter.applyfilters(analysis_params, ionfilters)
-    # Beta sample normalization: after filtering, which it would not change
-    # (the filters compare features within a sample, or replicates of one
-    # sample), and before the group statistics, which it does change.
-    if getattr(analysis_params, 'samplenorm', 'none') in ('sum', 'pqn'):
-        stats.samplenormalize(analysis_params)
-        if analysis_params.grpave:
-            stats.groupave(analysis_params)
-    if analysis_params.prperr:
-        stats.properr(analysis_params)
-
-    # Parse ion lists and add filter lists
-    groupionlists['cv'] = ionfilters['cv'].ions if analysis_params.CVfil else []
-    groupionlists['relfil'] = ionfilters['relfil'].ions if analysis_params.relfil else []
-    groupionlists['insource'] = ionfilters['insource'].ions if analysis_params.decon else []
-    groupionlists['adduct'] = ionfilters['adduct'].ions if getattr(analysis_params, 'adductgrp', False) else []
-    groupionlists['massdefect'] = ionfilters['massdefect'].ions if getattr(analysis_params, 'mdfil', False) else []
-
-    # Add groups column to iondict csv
-    iondict = pd.read_csv(analysis_params.outputdir / 'iondict.csv', sep=',', header=0, index_col=None)
-    iondict['groups'] = ''
-    for group in groupionlists:
-        iondict.loc[iondict['Compound'].isin(groupionlists[group]), 'groups'] += (' ' + str(group))
-    iondict.to_csv(analysis_params.outputdir / 'iondict.csv', header=True, index=None)
-
-    # Add default filters to querylist. Reuse the iondict already in memory
-    # (just written above, unchanged since) instead of re-reading it from
-    # disk -- and build the Compound-indexed view groupset needs once here,
-    # rather than each groupset() call below re-reading the file from disk
-    # itself (previously: once per Plot Feature Set configured).
-    iondict_by_compound = iondict.set_index('Compound')
-    # Features the mass defect filter or adduct grouping removed belong to no
-    # Plot Feature Set. The older filters are kept out through the
-    # cv/rel/insource tokens the caller puts in each set's exclusions; these
-    # two have no token, and a mass-defect failure is dropped before group
-    # averaging, so it has an empty `groups` string that no exclusion matches.
-    beta_removed = {str(ion) for name in ('massdefect', 'adduct') for ion in groupionlists[name]}
-    plottable = iondict_by_compound
-    if beta_removed:
-        plottable = iondict_by_compound[~iondict_by_compound.index.astype(str).isin(beta_removed)]
-    groupsets, filtereddfs = {}, {}
-    for elem in analysis_params.querylist:
-        groupsets[elem] = groupset(elem, analysis_params.querydict[elem], plottable)
-        filtereddfs[elem] = filter.listfilter(iondict, groupsets[elem].ionlist, True)
-
-
-    #block creates user specified plots some of these can be changed to eliminate a few arguments with data pulled from analysis_params
-    if analysis_params.FC:
-        stats.runfc(analysis_params, analysis_params.statstgrps)
-    if analysis_params.Ttest:
-        stats.runttest(analysis_params, analysis_params.statstgrps, groupsets)
-
-    #---Analysis info file writing---
-    runtime = stop_time()
-    msdata_filtered = pd.read_csv(analysis_params.outputdir / (analysis_params.filename.stem + '_filtered.csv'), sep = ',', header = [0, 1, 2], index_col = [0])
-    msdata_header = pd.read_csv(analysis_params.outputdir / (analysis_params.filename.stem + '_filtered.csv'), sep = ',', header = None, index_col = [0,1,2]).iloc[:3,:].transpose()
-    msdata_header.columns = ['Biolgroup', 'Sample', 'Injection']
-
-    iondict = pd.read_csv(analysis_params.outputdir / 'iondict.csv', sep = ',', header = [0], index_col = [0])
-
-    msdata_unformatted = pd.read_csv(analysis_params.filename, sep = ',', header = [0, 1, 2], index_col = [0, 1, 2]) #imports feature list
-    msdata = pd.read_csv(analysis_params.outputdir / (analysis_params.filename.name), sep = ',', header = [0, 1, 2], index_col = [0, 1, 2])
-    msdata_filtered = pd.read_csv(analysis_params.outputdir / (analysis_params.filename.stem + '_filtered.csv'), sep = ',', header = [0, 1, 2], index_col = [0, 1, 2])
-    analysisrec = open(analysis_params.outputdir / 'analysisinfo.txt',"w")
-    analysisrec.writelines(['Analysis Date: ' + str(datetime.now()) + '\n',
-                            'Runtime: ' + str(round(runtime, 2)) + ' seconds\n',
-                            'Input file: ' + str(analysis_params.filename) + '\n',
-                            'Sample list: ' + str(analysis_params.samplelistfilename) + '\n',
-                            'Extract metadata file: ' + str(analysis_params.extractmetadatafilename) + '\n',
-                            'Number of injections: ' + str(msdata_header['Injection'].nunique()) + '\n',
-                            'Number of samples: ' + str(msdata_header['Sample'].nunique())  + '\n',
-                            'Number of biological groups: ' + str(msdata_header['Biolgroup'].nunique())  + '\n',
-                            '\n',
-                            '\n',
-                            '---Filtering---\n',
-                            '-CV filtering-\n',
-                            'CV threshold: ' + str(analysis_params.cvthresh) + '\n',
-                            ('CV sample cutoff (beta): ' + str(getattr(analysis_params, 'cvgate_frac', 0.01))
-                             + ' x feature maximum\n') if getattr(analysis_params, 'cvgate', False) else '',
-                            ('Sample normalization (beta): '
-                             + {'sum': 'total signal', 'pqn': 'probabilistic quotient'}[analysis_params.samplenorm]
-                             + '\n'
-                             + ('Left out of normalization: '
-                                + ', '.join(map(str, getattr(analysis_params, 'samplenorm_skip', None) or []))
-                                + '\n' if getattr(analysis_params, 'samplenorm_skip', None) else '')
-                             ) if getattr(analysis_params, 'samplenorm', 'none') in ('sum', 'pqn') else '',
-                            '\n',
-                            '-Relative filtering-\n',
-                            'Ringing window: ' + str(analysis_params.ringingwin) + '\n',
-                            'Isotopic peak window: ' + str(analysis_params.isopeakwin) + '\n',
-                            'Dimer filter window: ' + str(analysis_params.dimerpeakwin) + '\n',
-                            'RT window: ' + str(analysis_params.RTwin) + '\n',
-                            'max isotopic peak shift: ' + str(analysis_params.maxisowin) + '\n',
-                            '\n',
-                            'Total features: ' + str(len(msdata.index)) + '\n'])
-
-
-    text = ''
-    if getattr(analysis_params, 'mdfil', False):
-        text += 'Features failing mass defect filtering: ' + str(len(ionfilters['massdefect'].ions)) + '/' + str(len(msdata_unformatted.index)) + ' ' + str(round(100 * len(ionfilters['massdefect'].ions) / len(msdata_unformatted.index), 2)) + '%\n'
-    if analysis_params.relfil:
-        text += 'Features failing peak correction filtering: ' + str(len(ionfilters['relfil'].ions)) + '/' + str(len(msdata_unformatted.index)) + ' ' + str(round(100 * len(ionfilters['relfil'].ions) / len(msdata_unformatted.index), 2)) + '%\n'
-    if analysis_params.blnkfltr:
-        text += 'Features failing blank filtering: ' + str(len(groupionlists[analysis_params.blnkgrp])) + '/' + str(len(msdata_unformatted.index)) + ' ' + str(round(100 * len(groupionlists[analysis_params.blnkgrp]) / len(msdata_unformatted.index), 2)) + '%\n'
-    if analysis_params.decon:
-        text += 'Features failing in-source/deconvolution filtering: ' + str(len(ionfilters['insource'].ions)) + '/' + str(len(msdata_unformatted.index)) + ' ' + str(round(100 * len(ionfilters['insource'].ions) / len(msdata_unformatted.index), 2)) + '%\n'
-    if getattr(analysis_params, 'adductgrp', False):
-        text += 'Features removed by adduct grouping: ' + str(len(ionfilters['adduct'].ions)) + '/' + str(len(msdata_unformatted.index)) + ' ' + str(round(100 * len(ionfilters['adduct'].ions) / len(msdata_unformatted.index), 2)) + '%\n'
-    if analysis_params.CVfil:
-        text += 'Features failing CV filtering: ' + str(len(ionfilters['cv'].ions)) + '/' + str(len(msdata_unformatted.index)) + ' ' + str(round(100 * len(ionfilters['cv'].ions) / len(msdata_unformatted.index), 2)) + '%\n'
-    text += 'Features failing any filters: ' + str(len(msdata_unformatted.index) - len(msdata_filtered.index)) + '/' + str(len(msdata_unformatted.index)) + ' ' + str(round(100 * (len(msdata_unformatted.index) - len(msdata_filtered.index)) / len(msdata_unformatted.index), 2)) + '%\n'
-    text += 'Features passing all filters: ' + str(len(msdata_filtered.index)) + '/' + str(len(msdata_unformatted.index)) + ' ' + str(round(100 * len(msdata_filtered.index) / len(msdata_unformatted.index), 2)) + '%\n'
-
-    analysisrec.writelines([text,
-                            '\n',
-                            '\n',
-                            '---Graphing Parameters---\n',
-                            'Filters: \n'])
-
-    for elem in normalize_graphfilters(analysis_params.graphfilters):
-        analysisrec.write(elem + '\n')
-
-    analysisrec.writelines(['\n',
-                            '-Groups-\n'])
-
-    for elem in analysis_params.querylist:
-        analysisrec.write(elem + '\n')
-
-    analysisrec.writelines(['\n',
-                            '-Plots generated-\n',
-                            'RT/mz: ' + str(analysis_params.MZRTplt) + '\n',
-                            'RT/mz/FC: ' + str(analysis_params.FC3Dplt) + ' ' + str(analysis_params.statstgrps) + '\n',
-                            'KMD/mz ' + str(analysis_params.KMD) + '\n',
-                            #'KMD/mz/RT ' + str(analysis_params.___) + '\n',
-                            'PCA unfiltered: ' + str(analysis_params.PCA) + '\n',
-                            'PCA filtered: ' + str(analysis_params.PCA) + '\n',
-                            'Dendrogram (ward) unfiltered: ' + str(analysis_params.Dendrogram) + '\n',
-                            'Dendrogram (ward) Filtered: ' + str(analysis_params.Dendrogram) + '\n',
-                            'Volcano plot: ' + str(analysis_params.Volcanoplt) + ' ' + str(analysis_params.statstgrps) + '\n',])
-    analysisrec.close()
-
-    return AnalysisResult(
-        ionfilters=ionfilters,
-        groupionlists=groupionlists,
-        groupsets=groupsets,
-        filtereddfs=filtereddfs,
-    )
+    outputdir = Path(params.outputdir)
+    msfastio.write_outputs(analysis, outputdir, params.filename, peaks.header)
+    msfastio.write_analysisinfo(outputdir / 'analysisinfo.txt', analysis, params.filename,
+                                params.samplelistfilename, params.extractmetadatafilename,
+                                time.time() - started)
+    return analysis.result()
