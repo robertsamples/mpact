@@ -22,9 +22,11 @@ These functions are deliberately free of any Qt/GUI dependency so they can be
 unit-tested headlessly.
 """
 
+import math
 import re
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 
@@ -242,6 +244,84 @@ def _match_index(mz, rt, features, mz_tol, rt_tol):
     return best_idx
 
 
+class _FeatureIndex:
+    """A feature list sorted by m/z, for the two tolerance lookups the
+    exports make: ``match`` (what ``_match_index`` returns) and
+    ``any_within`` (the fallback test of ``filter_source_peaktable``).
+
+    Both lookups used to scan every feature in Python for every query, so
+    their cost grew as queries x features. On a 54,000-row MS-DIAL table
+    with 16,000 surviving features that was about 1.5 billion comparisons
+    and most of a run's time (MS-DIAL entries never match by id, so every
+    one took the scan). A binary search on m/z narrows each query to the
+    features in its window, and the original tests are then applied to
+    those, so each result is the one the scan gave, including ties (the
+    earliest feature wins) and the odd cases of missing values.
+    """
+
+    def __init__(self, features):
+        self.features = features
+        self.mz = np.array([mz for _compound, mz, _rt in features], dtype=float)
+        rts = [rt for _compound, _mz, rt in features]
+        self.rt_known = np.array([rt is not None for rt in rts], dtype=bool)
+        self.rt = np.array([np.nan if rt is None else rt for rt in rts], dtype=float)
+        finite = np.isfinite(self.mz)
+        self.order = np.flatnonzero(finite)[np.argsort(self.mz[finite], kind='stable')]
+        self.sorted_mz = self.mz[self.order]
+        # A feature without a finite m/z is outside the sorted list. The scan
+        # tests it like any other (abs(nan - mz) > tol is False, so
+        # _match_index treats it as inside every window), so it is tested
+        # with every query.
+        self.unsorted = np.flatnonzero(~finite)
+
+    def _candidates(self, mz, tol):
+        """Every feature that can be within ``tol`` of ``mz``, in file order:
+        the window is padded well beyond rounding error, and the callers
+        apply the exact test."""
+        pad = 1e-6 * (1.0 + abs(tol))
+        lo = np.searchsorted(self.sorted_mz, mz - tol - pad, side='left')
+        hi = np.searchsorted(self.sorted_mz, mz + tol + pad, side='right')
+        return np.sort(np.concatenate([self.order[lo:hi], self.unsorted]))
+
+    def match(self, mz, rt, mz_tol, rt_tol):
+        """``_match_index(mz, rt, features, mz_tol, rt_tol)``."""
+        if not math.isfinite(mz):
+            return _match_index(mz, rt, self.features, mz_tol, rt_tol)
+        cand = self._candidates(mz, mz_tol)
+        dmz = np.abs(self.mz[cand] - mz)
+        inside = ~(dmz > mz_tol)
+        if rt is not None:
+            drt = np.abs(self.rt[cand] - rt)
+            inside &= ~(self.rt_known[cand] & (drt > rt_tol))
+        cand, dmz = cand[inside], dmz[inside]
+        if cand.size == 0:
+            return None
+        score = dmz
+        if rt is not None:
+            score = dmz + np.where(self.rt_known[cand], drt[inside], 0.0)
+        # The scan keeps the first candidate and replaces it only with a
+        # strictly lower score; nothing compares lower than NaN, and NaN
+        # compares lower than nothing.
+        if np.isnan(score[0]):
+            return int(cand[0])
+        scored = ~np.isnan(score)
+        cand, score = cand[scored], score[scored]
+        return int(cand[np.argmax(score == score.min())])
+
+    def any_within(self, mz, rt, mz_tol, rt_tol):
+        """True if some feature is within ``mz_tol`` of ``mz`` and, where
+        both have one, within ``rt_tol`` of ``rt``."""
+        if not math.isfinite(mz):
+            return any(abs(fmz - mz) <= mz_tol
+                       and (frt is None or rt is None or abs(frt - rt) <= rt_tol)
+                       for _compound, fmz, frt in self.features)
+        cand = self._candidates(mz, mz_tol)
+        inside = np.abs(self.mz[cand] - mz) <= mz_tol
+        if rt is not None:
+            inside &= ~self.rt_known[cand] | (np.abs(self.rt[cand] - rt) <= rt_tol)
+        return bool(inside.any())
+
+
 # --------------------------------------------------------------------------- #
 # GNPS2 re-indexing of fragmentation files
 # --------------------------------------------------------------------------- #
@@ -271,6 +351,7 @@ def reindex_fragments(peaktable_path, frag_path, out_path,
     """
     features = _read_feature_table(peaktable_path)
     id_map = {str(compound): idx for idx, (compound, _mz, _rt) in enumerate(features)}
+    index = _FeatureIndex(features)
     entries = parse_fragments(frag_path)
     suffix = Path(frag_path).suffix.lower()
 
@@ -280,7 +361,7 @@ def reindex_fragments(peaktable_path, frag_path, out_path,
         # adduct-m/z differences); fall back to m/z (+RT) tolerance matching.
         idx = id_map.get(str(entry.comment)) if entry.comment is not None else None
         if idx is None and entry.mz is not None:
-            idx = _match_index(entry.mz, entry.rt, features, mz_tol, rt_tol)
+            idx = index.match(entry.mz, entry.rt, mz_tol, rt_tol)
         if idx is not None:
             matched.append((idx + 1, entry))  # 1-based row id
 
@@ -361,23 +442,23 @@ def filter_source_peaktable(source_path, filtered_internal_path, out_path,
 
     surviving = _read_feature_table(filtered_internal_path)
     kept_ids = {str(cid) for cid, _mz, _rt in surviving}
-    kept = [(mz, rt) for _id, mz, rt in surviving]
+    kept = _FeatureIndex(surviving)
 
+    # The three columns as lists, rather than a pandas lookup per cell.
+    ids, mzs, rts = (raw.iloc[:, col].tolist() for col in (0, mz_col, rt_col))
     keep_rows = list(range(data_start))  # header rows always kept
     for row_idx in range(data_start, len(raw)):
         # Fast path: exact compound-id match on column 0 (shared between the
         # source and internal tables); fall back to m/z (+RT) tolerance.
-        if _first_cell(raw.iloc[row_idx, 0]) in kept_ids:
+        if _first_cell(ids[row_idx]) in kept_ids:
             keep_rows.append(row_idx)
             continue
-        mz = _to_float(raw.iloc[row_idx, mz_col])
-        rt = _to_float(raw.iloc[row_idx, rt_col])
+        mz = _to_float(mzs[row_idx])
+        rt = _to_float(rts[row_idx])
         if mz is None:
             continue
-        for fmz, frt in kept:
-            if abs(fmz - mz) <= mz_tol and (frt is None or rt is None or abs(frt - rt) <= rt_tol):
-                keep_rows.append(row_idx)
-                break
+        if kept.any_within(mz, rt, mz_tol, rt_tol):
+            keep_rows.append(row_idx)
 
     out = raw.iloc[keep_rows, :]
     out.to_csv(out_path, sep=sep, header=False, index=False)
