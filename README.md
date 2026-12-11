@@ -2,7 +2,7 @@
 
 Metabolomics Peak Analysis Computational Tool.
 
-> **The MPACT desktop app is deprecated.** MPACT now runs in the browser at
+> **The MPACT desktop app is now limited development/deprecated.** MPACT now runs in the browser at
 > **[mpactms.org](https://mpactms.org)**, with no installation. Its source is in
 > [robertsamples/mpactweb](https://github.com/robertsamples/mpactweb).
 >
